@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111418">
+<title>Aviso de concello</title>
+<style>
+:root{--bg:#111418;--ink:#f4f6f8;--muted:#9aa4ae;--in:#1f9d55;--out:#e8251a;--card:#1b2026}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.4 system-ui,-apple-system,Roboto,sans-serif;min-height:100vh;display:flex;flex-direction:column}
+#estado{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;transition:background .4s}
+#estado.dentro{background:var(--in)}#estado.fuera{background:var(--out)}
+#zona{font-size:clamp(40px,12vw,80px);font-weight:800;line-height:1.05}
+#tarifa{font-size:clamp(26px,7vw,44px);font-weight:700;margin-top:12px}
+#concello{font-size:24px;margin-top:16px;opacity:.95}
+#info{font-size:16px;margin-top:10px;opacity:.85}
+.bar{padding:16px;display:grid;gap:12px;background:var(--card)}
+button{font:inherit;font-size:22px;font-weight:700;min-height:60px;border:0;border-radius:14px;cursor:pointer}
+#btn{background:#f4f6f8;color:#111418}
+#btn.on{background:#3a4149;color:#fff}
+.fila{display:flex;gap:8px;align-items:center}
+.fila input{flex:1;font-size:18px;padding:12px;border-radius:10px;border:1px solid #3a4149;background:#111418;color:var(--ink)}
+.fila button{font-size:16px;min-height:48px;padding:0 14px;background:#3a4149;color:#fff}
+label.chk{display:flex;gap:10px;align-items:center;font-size:18px}
+label.chk input{width:26px;height:26px}
+#log{font-size:16px;color:var(--muted);max-height:30vh;overflow:auto}
+#log div{padding:6px 0;border-top:1px solid #2a3038}
+#log b{color:var(--ink)}
+</style>
+</head>
+<body>
+<section id="estado">
+  <div id="zona">Pulsa EMPEZAR</div>
+  <div id="tarifa"></div>
+  <div id="concello"></div>
+  <div id="info">Necesita GPS e internet la primera vez</div>
+</section>
+<section class="bar">
+  <button id="btn">EMPEZAR</button>
+  <div class="fila">
+    <input id="base" aria-label="Municipio de tu licencia">
+    <button id="cargar">Cambiar</button>
+  </div>
+  <label class="chk"><input type="checkbox" id="voz" checked> Avisar también en voz alta</label>
+  <div id="log"></div>
+</section>
+<script>
+{
+const $=id=>document.getElementById(id);
+const LS={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+let base=LS.get('base')||'Santiago de Compostela';
+let poly=null,watchId=null,wake=null,audio=null;
+let lado=null,pendiente=null,cuenta=0;          // dentro/fuera confirmado
+let concelloActual=null,ultimaConsulta=0;
+let ultimaPos=null;
+$('base').value=base;
+
+function txt(el,s){el.textContent=s}
+function hora(){return new Date().toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'})}
+function apunta(html){const d=document.createElement('div');d.innerHTML=html;$('log').prepend(d)}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+
+// ---- Límite del municipio (OpenStreetMap), guardado en el móvil ----
+async function cargarLimite(nombre,forzar){
+  const clave='poly:'+nombre;
+  if(!forzar){const c=LS.get(clave);if(c){poly=JSON.parse(c);return true}}
+  txt($('info'),'Descargando límite de '+nombre+'…');
+  const url='https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=es&polygon_geojson=1&polygon_threshold=0.0001&limit=10&q='+encodeURIComponent(nombre);
+  const r=await fetch(url,{headers:{'Accept-Language':'es'}});
+  const lista=await r.json();
+  const ok=lista.find(x=>x.geojson&&/Polygon/.test(x.geojson.type)&&(x.addresstype==='municipality'||x.type==='administrative'))
+        ||lista.find(x=>x.geojson&&/Polygon/.test(x.geojson.type));
+  if(!ok)throw new Error('No encuentro el límite de '+nombre);
+  poly=ok.geojson;
+  LS.set(clave,JSON.stringify(poly));
+  return true;
+}
+
+// ---- ¿Punto dentro del polígono? ----
+function enAnillo(x,y,a){let d=false;for(let i=0,j=a.length-1;i<a.length;j=i++){const[xi,yi]=a[i],[xj,yj]=a[j];if((yi>y)!==(yj>y)&&x<(xj-xi)*(y-yi)/(yj-yi)+xi)d=!d}return d}
+function enPoligono(x,y,p){if(!enAnillo(x,y,p[0]))return false;for(let k=1;k<p.length;k++)if(enAnillo(x,y,p[k]))return false;return true}
+function dentro(lon,lat){
+  if(poly.type==='Polygon')return enPoligono(lon,lat,poly.coordinates);
+  return poly.coordinates.some(p=>enPoligono(lon,lat,p));
+}
+
+// ---- Avisos ----
+function pitido(agudo){
+  if(!audio)return;
+  const t=audio.currentTime;
+  [0,0.35,0.7].forEach(d=>{const o=audio.createOscillator(),g=audio.createGain();
+    o.frequency.value=agudo?1200:700;o.connect(g);g.connect(audio.destination);
+    g.gain.setValueAtTime(0.0001,t+d);g.gain.exponentialRampToValueAtTime(0.6,t+d+0.02);g.gain.exponentialRampToValueAtTime(0.0001,t+d+0.28);
+    o.start(t+d);o.stop(t+d+0.3)});
+}
+function decir(s){if(!$('voz').checked||!('speechSynthesis' in window))return;const u=new SpeechSynthesisUtterance(s);u.lang='es-ES';speechSynthesis.cancel();speechSynthesis.speak(u)}
+function vibrar(){try{navigator.vibrate&&navigator.vibrate([400,150,400,150,400])}catch(e){}}
+
+function pinta(){
+  const e=$('estado');e.className=lado||'';
+  if(lado==='dentro'){txt($('zona'),'DENTRO de '+base);txt($('tarifa'),'Tarifa urbana')}
+  if(lado==='fuera'){txt($('zona'),'FUERA de '+base);txt($('tarifa'),'Tarifa interurbana')}
+  txt($('concello'),concelloActual?'Concello: '+concelloActual:'');
+}
+
+function cambioLado(nuevo,primera){
+  lado=nuevo;pinta();
+  if(primera){apunta('<b>'+hora()+'</b> Empieza '+(nuevo==='dentro'?'dentro':'fuera')+' de '+esc(base));return}
+  vibrar();pitido(nuevo==='fuera');
+  if(nuevo==='fuera'){decir('Sales de '+base+'. Tarifa interurbana.');apunta('<b>'+hora()+'</b> SALES de '+esc(base)+' → interurbana')}
+  else{decir('Entras en '+base+'. Tarifa urbana.');apunta('<b>'+hora()+'</b> ENTRAS en '+esc(base)+' → urbana')}
+  ultimaConsulta=0; // pide el nombre del concello nuevo
+}
+
+// ---- Nombre del concello donde estás (con internet, como mucho cada 40 s) ----
+async function nombreConcello(lat,lon){
+  if(Date.now()-ultimaConsulta<40000)return;
+  ultimaConsulta=Date.now();
+  try{
+    const r=await fetch('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&lat='+lat+'&lon='+lon,{headers:{'Accept-Language':'es'}});
+    const j=await r.json(),a=j.address||{};
+    const n=a.municipality||a.city||a.town||a.village||a.county;
+    if(n&&n!==concelloActual){
+      const antes=concelloActual;concelloActual=n;pinta();
+      if(antes){apunta('<b>'+hora()+'</b> Entras en el concello de '+esc(n));
+        if(lado==='fuera'){vibrar();decir('Entras en '+n)}}
+    }
+  }catch(e){}
+}
+
+// ---- GPS ----
+function posicion(p){
+  const{latitude:lat,longitude:lon,accuracy:acc}=p.coords;
+  ultimaPos=[lat,lon];
+  txt($('info'),'GPS ±'+Math.round(acc)+' m · '+hora());
+  if(acc>150)return; // señal mala: no decide
+  const ahora=dentro(lon,lat)?'dentro':'fuera';
+  if(lado===null){cambioLado(ahora,true);nombreConcello(lat,lon);return}
+  if(ahora===lado){pendiente=null;cuenta=0}
+  else{ // pide 2 lecturas seguidas para no avisar en falso junto al límite
+    if(pendiente===ahora)cuenta++;else{pendiente=ahora;cuenta=1}
+    if(cuenta>=2){pendiente=null;cuenta=0;cambioLado(ahora,false)}
+  }
+  nombreConcello(lat,lon);
+}
+function errorGPS(e){txt($('info'),e.code===1?'Has denegado el GPS: actívalo en los permisos del navegador':'Sin señal GPS, reintentando…')}
+
+async function pantallaEncendida(){
+  try{if('wakeLock' in navigator)wake=await navigator.wakeLock.request('screen')}catch(e){}
+}
+document.addEventListener('visibilitychange',()=>{if(watchId!==null&&document.visibilityState==='visible')pantallaEncendida()});
+
+async function empezar(){
+  try{audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume()}catch(e){}
+  try{await cargarLimite(base,false)}catch(e){txt($('info'),e.message+'. Revisa el nombre o la conexión.');return}
+  if(!navigator.geolocation){txt($('info'),'Este navegador no tiene GPS');return}
+  watchId=navigator.geolocation.watchPosition(posicion,errorGPS,{enableHighAccuracy:true,maximumAge:3000,timeout:20000});
+  await pantallaEncendida();
+  $('btn').textContent='PARAR';$('btn').classList.add('on');
+  txt($('zona'),'Buscando GPS…');
+}
+function parar(){
+  if(watchId!==null)navigator.geolocation.clearWatch(watchId);
+  watchId=null;lado=null;pendiente=null;cuenta=0;
+  try{wake&&wake.release()}catch(e){}wake=null;
+  $('btn').textContent='EMPEZAR';$('btn').classList.remove('on');
+  $('estado').className='';txt($('zona'),'Parado');txt($('tarifa'),'');
+}
+$('btn').addEventListener('click',()=>watchId===null?empezar():parar());
+$('cargar').addEventListener('click',async()=>{
+  const n=$('base').value.trim();if(!n)return;
+  try{base=n;await cargarLimite(n,true);LS.set('base',n);lado=null;txt($('info'),'Límite de '+n+' cargado');apunta('<b>'+hora()+'</b> Municipio base: '+esc(n))}
+  catch(e){txt($('info'),e.message)}
+});
+}
+</script>
+</body>
+</html>
